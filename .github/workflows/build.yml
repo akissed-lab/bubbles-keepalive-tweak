@@ -8,17 +8,19 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Theos
         run: |
+          sudo rm -rf ~/theos
           git clone --recursive https://github.com/theos/theos.git ~/theos
-          echo "THEOS=~/theos" >> $GITHUB_ENV
+          echo "THEOS=$HOME/theos" >> $GITHUB_ENV
       - name: Install iOS SDK
         run: |
           mkdir -p ~/theos/sdks
-          curl -L "https://github.com/theos/sdks/archive/refs/heads/master.zip" -o /tmp/sdks.zip
-          unzip -q /tmp/sdks.zip -d /tmp/sdks
-          cp -R /tmp/sdks/sdks-master/*.sdk ~/theos/sdks/ || true
+          curl -L "https://github.com/xybp888/iOS-SDKs/archive/refs/heads/master.zip" -o /tmp/sdks.zip
+          unzip -q /tmp/sdks.zip -d /tmp/sdks2
+          cp -R /tmp/sdks2/iOS-SDKs-master/*.sdk ~/theos/sdks/ || true
+          ls ~/theos/sdks | head -20
       - name: Build
         run: |
-          export THEOS=~/theos
+          export THEOS=$HOME/theos
           make clean
           make package FINALPACKAGE=1
       - name: Upload artifact
@@ -26,6 +28,7 @@ jobs:
         with:
           name: BubblesKeepAlive-dylib
           path: |
-            packages/*.deb
+            .theos/obj/debug/*.dylib
             .theos/obj/*.dylib
             **/BubblesKeepAlive.dylib
+            packages/*.deb
