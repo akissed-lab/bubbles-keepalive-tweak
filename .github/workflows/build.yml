@@ -1,0 +1,31 @@
+name: Build tweak
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Theos
+        run: |
+          git clone --recursive https://github.com/theos/theos.git ~/theos
+          echo "THEOS=~/theos" >> $GITHUB_ENV
+      - name: Install iOS SDK
+        run: |
+          mkdir -p ~/theos/sdks
+          curl -L "https://github.com/theos/sdks/archive/refs/heads/master.zip" -o /tmp/sdks.zip
+          unzip -q /tmp/sdks.zip -d /tmp/sdks
+          cp -R /tmp/sdks/sdks-master/*.sdk ~/theos/sdks/ || true
+      - name: Build
+        run: |
+          export THEOS=~/theos
+          make clean
+          make package FINALPACKAGE=1
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BubblesKeepAlive-dylib
+          path: |
+            packages/*.deb
+            .theos/obj/*.dylib
+            **/BubblesKeepAlive.dylib
