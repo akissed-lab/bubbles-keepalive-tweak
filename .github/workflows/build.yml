@@ -13,11 +13,13 @@ jobs:
           echo "THEOS=$HOME/theos" >> $GITHUB_ENV
       - name: Install iOS SDK
         run: |
+          set -e
           mkdir -p ~/theos/sdks
           curl -L "https://github.com/xybp888/iOS-SDKs/archive/refs/heads/master.zip" -o /tmp/sdks.zip
-          unzip -q /tmp/sdks.zip -d /tmp/sdks2
-          cp -R /tmp/sdks2/iOS-SDKs-master/*.sdk ~/theos/sdks/ || true
-          ls ~/theos/sdks | head -20
+          python3 -m zipfile -e /tmp/sdks.zip /tmp/sdks2
+          # copy newest-ish iPhoneOS sdk if present
+          cp -R /tmp/sdks2/iOS-SDKs-master/iPhoneOS*.sdk ~/theos/sdks/ 2>/dev/null || true
+          ls -la ~/theos/sdks
       - name: Build
         run: |
           export THEOS=$HOME/theos
