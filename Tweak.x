@@ -49,51 +49,160 @@ static NSString *stateName(void) {
 }
 
 // ---------------------------------------------------------------
-// 1. Тихое аудио
+// 1. Тихое аудио — точный порт TelegramUI.WGBackgroundKeepAlive
+//    из Whitegram (восстановлено по дизассемблеру TelegramUIFramework):
+//      - файл Documents/wg_keepalive_silence.wav: 8000 Гц, 16 бит, моно, 1 с
+//      - AVAudioSession: Playback / Default / MixWithOthers, setActive:YES
+//      - AVAudioPlayer: numberOfLoops=-1, volume=0, prepareToPlay, play
+//      - сторожевой таймер каждые 15 с перезапускает воспроизведение
+//      - прерывание: Began -> перезапуск, Ended -> остановка
+//      - media services reset -> пересоздание плеера
+//      - лог "[WGKeepAlive] %@"
 // ---------------------------------------------------------------
 
+// Ключ настройки. По умолчанию включено, чтобы поведение прежних сборок не менялось.
+static NSString *const kBKEnabledKey = @"bubblesBackgroundKeepAlive";
+
+static BOOL bkKeepAliveEnabled(void) {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    if ([defaults objectForKey:kBKEnabledKey] == nil) return YES;
+    return [defaults boolForKey:kBKEnabledKey];
+}
+
+static void bkSetKeepAliveEnabled(BOOL enabled) {
+    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kBKEnabledKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+}
+
 static AVAudioPlayer *silentPlayer;
+static BOOL bkHolding = NO;
+
+static void ensureSilentAudio(NSString *reason);
+static void bkStopSilentAudio(NSString *reason);
+static void bkEnsureWatchdog(void);
+
+static NSURL *bkSilenceFileURL(void) {
+    NSString *documents = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    if (!documents) documents = NSTemporaryDirectory();
+    return [NSURL fileURLWithPath:[documents stringByAppendingPathComponent:@"wg_keepalive_silence.wav"]];
+}
 
 static NSData *makeSilentWav(void) {
-    // 1 секунда тишины, 8 кГц, 8 бит, моно. В 8-бит PCM тишина = 128.
-    NSMutableData *wav = [NSMutableData dataWithLength:8044];
-    uint8_t *b = (uint8_t *)wav.mutableBytes;
-    memcpy(b, "RIFF", 4);
-    uint32_t riffSize = 8036;       memcpy(b + 4, &riffSize, 4);
-    memcpy(b + 8, "WAVEfmt ", 8);
-    uint32_t fmtSize = 16;          memcpy(b + 16, &fmtSize, 4);
-    uint16_t audioFormat = 1;       memcpy(b + 20, &audioFormat, 2);
-    uint16_t channels = 1;          memcpy(b + 22, &channels, 2);
-    uint32_t sampleRate = 8000;     memcpy(b + 24, &sampleRate, 4);
-    uint32_t byteRate = 8000;       memcpy(b + 28, &byteRate, 4);
-    uint16_t blockAlign = 1;        memcpy(b + 32, &blockAlign, 2);
-    uint16_t bits = 8;              memcpy(b + 34, &bits, 2);
-    memcpy(b + 36, "data", 4);
-    uint32_t dataSize = 8000;       memcpy(b + 40, &dataSize, 4);
-    memset(b + 44, 128, 8000);
+    // Whitegram пишет ровно 1 секунду нулей: 8000 Гц, 16 бит, моно.
+    const uint32_t sampleRate = 8000;
+    const uint16_t channels = 1;
+    const uint16_t bitsPerSample = 16;
+    const uint16_t blockAlign = channels * bitsPerSample / 8;   // 2
+    const uint32_t byteRate = sampleRate * blockAlign;          // 16000
+    const uint32_t dataSize = byteRate;                         // 16000 = 1 c
+    const uint32_t riffSize = 36 + dataSize;                    // 16036
+
+    NSMutableData *wav = [NSMutableData dataWithCapacity:44 + dataSize];
+    uint16_t u16;
+    uint32_t u32;
+
+    [wav appendBytes:"RIFF" length:4];
+    u32 = riffSize;      [wav appendBytes:&u32 length:4];
+    [wav appendBytes:"WAVE" length:4];
+    [wav appendBytes:"fmt " length:4];
+    u32 = 16;            [wav appendBytes:&u32 length:4];
+    u16 = 1;             [wav appendBytes:&u16 length:2]; // PCM
+    u16 = channels;      [wav appendBytes:&u16 length:2];
+    u32 = sampleRate;    [wav appendBytes:&u32 length:4];
+    u32 = byteRate;      [wav appendBytes:&u32 length:4];
+    u16 = blockAlign;    [wav appendBytes:&u16 length:2];
+    u16 = bitsPerSample; [wav appendBytes:&u16 length:2];
+    [wav appendBytes:"data" length:4];
+    u32 = dataSize;      [wav appendBytes:&u32 length:4];
+    [wav appendData:[NSMutableData dataWithLength:dataSize]]; // нули
+
     return wav;
 }
 
-static void ensureSilentAudio(NSString *reason) {
-    if (silentPlayer && silentPlayer.isPlaying) return;
+static void bkStartSilentAudio(NSString *reason) {
+    if (bkHolding) return;
 
-    NSError *catErr = nil, *actErr = nil, *plErr = nil;
+    NSURL *url = bkSilenceFileURL();
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    if (![fileManager fileExistsAtPath:url.path]) {
+        NSError *writeError = nil;
+        if (![makeSilentWav() writeToURL:url options:NSDataWritingAtomic error:&writeError]) {
+            klog(@"[%@] тишину записать не удалось: %@", reason, writeError);
+            return;
+        }
+    }
+
     AVAudioSession *session = [AVAudioSession sharedInstance];
-    [session setCategory:AVAudioSessionCategoryPlayback
-             withOptions:AVAudioSessionCategoryOptionMixWithOthers
-                   error:&catErr];
-    [session setActive:YES error:&actErr];
+    NSError *catErr = nil, *actErr = nil, *plErr = nil;
 
-    silentPlayer = [[AVAudioPlayer alloc] initWithData:makeSilentWav() error:&plErr];
-    if (!silentPlayer) {
-        klog(@"[%@] плеер не создан: %@", reason, plErr);
+    if (![session setCategory:AVAudioSessionCategoryPlayback
+                         mode:AVAudioSessionModeDefault
+                      options:AVAudioSessionCategoryOptionMixWithOthers
+                        error:&catErr]) {
+        klog(@"[%@] сессию поднять не удалось: %@", reason, catErr);
         return;
     }
+    if (![session setActive:YES error:&actErr]) {
+        klog(@"[%@] сессию поднять не удалось: %@", reason, actErr);
+        return;
+    }
+
+    silentPlayer = [[AVAudioPlayer alloc] initWithContentsOfURL:url error:&plErr];
+    if (!silentPlayer) {
+        NSError *deactivateError = nil;
+        [session setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:&deactivateError];
+        klog(@"[%@] проигрыватель не создался: %@", reason, plErr);
+        return;
+    }
+
     silentPlayer.numberOfLoops = -1;
-    silentPlayer.volume = 0.01f;
-    BOOL ok = [silentPlayer play];
-    klog(@"[%@] старт аудио: play=%d cat=%ld act=%ld state=%@",
-         reason, ok, (long)catErr.code, (long)actErr.code, stateName());
+    silentPlayer.volume = 0.0f;
+    [silentPlayer prepareToPlay];
+
+    if (![silentPlayer play]) {
+        NSError *deactivateError = nil;
+        [session setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:&deactivateError];
+        silentPlayer = nil;
+        klog(@"[%@] play() вернул false", reason);
+        return;
+    }
+
+    bkHolding = YES;
+    bkEnsureWatchdog();
+    klog(@"[WGKeepAlive][%@] удержание началось (state=%@)", reason, stateName());
+}
+
+static void bkStopSilentAudio(NSString *reason) {
+    if (!bkHolding) return;
+    bkHolding = NO;
+    if (silentPlayer) [silentPlayer stop];
+    silentPlayer = nil;
+    klog(@"[WGKeepAlive][%@] удержание остановлено", reason);
+
+    NSError *error = nil;
+    [[AVAudioSession sharedInstance] setActive:NO
+                                   withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+                                         error:&error];
+}
+
+static void bkEnsureWatchdog(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSTimer *timer = [NSTimer timerWithTimeInterval:15.0 repeats:YES block:^(NSTimer *t) {
+            if (!gInBackground) return;
+            ensureSilentAudio(@"watchdog");
+        }];
+        [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
+    });
+}
+
+static void ensureSilentAudio(NSString *reason) {
+    if (!bkKeepAliveEnabled()) {
+        if (bkHolding) bkStopSilentAudio(reason);
+        return;
+    }
+    if (silentPlayer && silentPlayer.isPlaying) return;
+    bkStartSilentAudio(reason);
 }
 
 // ---------------------------------------------------------------
@@ -504,12 +613,20 @@ static void scheduleRich(void) {
                         usingBlock:^(NSNotification *n) {
                 NSUInteger type = [n.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue];
                 klog(@"прерывание аудио type=%lu", (unsigned long)type);
-                if (type == AVAudioSessionInterruptionTypeEnded) ensureSilentAudio(@"interruption");
+                // Как в Whitegram: Ended -> останавливаемся (сторож поднимет заново),
+                // Began -> сразу пробуем перезапуститься.
+                if (type == AVAudioSessionInterruptionTypeEnded) {
+                    bkStopSilentAudio(@"interruption-ended");
+                } else if (bkKeepAliveEnabled()) {
+                    klog(@"[WGKeepAlive] перехват закончился, пробуем снова");
+                    ensureSilentAudio(@"interruption-began");
+                }
             }];
             [nc addObserverForName:AVAudioSessionMediaServicesWereResetNotification object:nil queue:q
                         usingBlock:^(NSNotification *n) {
-                klog(@"media services reset");
+                klog(@"звуковая подсистема перезапущена, собираем заново");
                 silentPlayer = nil;
+                bkHolding = NO;
                 ensureSilentAudio(@"reset");
             }];
 
@@ -522,3 +639,276 @@ static void scheduleRich(void) {
         });
     }
 }
+
+// ---------------------------------------------------------------
+// 4. Настройки Bubbles: пункт «Уведомления в фоне» и экран с переключателем.
+//    Контроллеры настроек Bubbles — приватные Swift-классы, поэтому
+//    пункт аккуратно добавляется в уже показанный список настроек.
+// ---------------------------------------------------------------
+
+static NSString *bkLocalized(NSString *en, NSString *ru) {
+    NSString *lang = [[[NSLocale preferredLanguages] firstObject] lowercaseString] ?: @"en";
+    if ([lang hasPrefix:@"ru"] || [lang hasPrefix:@"uk"] || [lang hasPrefix:@"be"]) return ru;
+    return en;
+}
+
+@interface BKNotificationsSettingsController : UITableViewController
+@end
+
+@implementation BKNotificationsSettingsController
+
+- (instancetype)init {
+    return [super initWithStyle:UITableViewStyleInsetGrouped];
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = bkLocalized(@"Background notifications", @"Уведомления в фоне");
+    self.tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    if (@available(iOS 15.0, *)) {
+        self.tableView.sectionHeaderTopPadding = 0.0;
+    }
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self.tableView reloadData];
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return 2;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return section == 0 ? 1 : 0;
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    return section == 0 ? bkLocalized(@"Notifications", @"Уведомления") : nil;
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (section == 0) {
+        return bkLocalized(@"Bubbles shows notifications by itself, so the system suspends it a few seconds after you leave and they go silent.\nWith this on the app plays a silent track and stays in the background, so notifications always arrive.\nBattery use is noticeably higher.",
+                           @"Bubbles показывает уведомления сам, поэтому система приостанавливает приложение через несколько секунд после выхода, и уведомления перестают приходить.\nС этой опцией приложение проигрывает беззвучную дорожку и остаётся в фоне, поэтому уведомления приходят всегда.\nРасход батареи заметно выше.");
+    }
+    return bkLocalized(@"Make sure Background App Refresh is enabled for Bubbles in iOS Settings, otherwise the system may still suspend it.",
+                       @"Убедитесь, что для Bubbles включено «Обновление контента» в настройках iOS, иначе система всё равно может приостановить приложение.");
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    static NSString *identifier = @"BKSwitchCell";
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:identifier];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:identifier];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        UISwitch *toggle = [[UISwitch alloc] init];
+        [toggle addTarget:self action:@selector(toggleChanged:) forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = toggle;
+    }
+    cell.textLabel.text = bkLocalized(@"Keep alive in background", @"Не засыпать в фоне");
+    UISwitch *toggle = (UISwitch *)cell.accessoryView;
+    toggle.on = bkKeepAliveEnabled();
+    return cell;
+}
+
+- (void)toggleChanged:(UISwitch *)sender {
+    bkSetKeepAliveEnabled(sender.isOn);
+    klog(@"настройка: keepalive=%d", sender.isOn ? 1 : 0);
+    if (sender.isOn) {
+        ensureSilentAudio(@"settings-on");
+    } else {
+        bkStopSilentAudio(@"settings-off");
+    }
+}
+
+@end
+
+static const NSInteger kBKRowTag = 0x424B524F; // 'BKRO'
+
+@interface BKEntryRowView : UIControl
+@property (nonatomic, weak) UIViewController *host;
+@end
+
+@implementation BKEntryRowView
+
+- (instancetype)initWithWidth:(CGFloat)width {
+    self = [super initWithFrame:CGRectMake(0, 0, width, 52)];
+    if (self) {
+        self.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+        self.layer.cornerRadius = 10.0;
+        self.clipsToBounds = YES;
+
+        UILabel *title = [[UILabel alloc] init];
+        title.translatesAutoresizingMaskIntoConstraints = NO;
+        title.font = [UIFont systemFontOfSize:17.0];
+        title.textColor = [UIColor labelColor];
+        title.text = bkLocalized(@"Background notifications", @"Уведомления в фоне");
+        [self addSubview:title];
+
+        UILabel *value = [[UILabel alloc] init];
+        value.translatesAutoresizingMaskIntoConstraints = NO;
+        value.font = [UIFont systemFontOfSize:16.0];
+        value.textColor = [UIColor secondaryLabelColor];
+        value.textAlignment = NSTextAlignmentRight;
+        value.text = bkKeepAliveEnabled() ? bkLocalized(@"On", @"Вкл") : bkLocalized(@"Off", @"Выкл");
+        [self addSubview:value];
+
+        UIImageView *chevron = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"chevron.right"]];
+        chevron.translatesAutoresizingMaskIntoConstraints = NO;
+        chevron.tintColor = [UIColor tertiaryLabelColor];
+        chevron.contentMode = UIViewContentModeScaleAspectFit;
+        [self addSubview:chevron];
+
+        [NSLayoutConstraint activateConstraints:@[
+            [title.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:16.0],
+            [title.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+            [value.trailingAnchor constraintEqualToAnchor:chevron.leadingAnchor constant:-8.0],
+            [value.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+            [title.trailingAnchor constraintLessThanOrEqualToAnchor:value.leadingAnchor constant:-8.0],
+            [chevron.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-16.0],
+            [chevron.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+            [chevron.widthAnchor constraintEqualToConstant:10.0],
+            [chevron.heightAnchor constraintEqualToConstant:16.0],
+        ]];
+
+        [self addTarget:self action:@selector(tapped) forControlEvents:UIControlEventTouchUpInside];
+    }
+    return self;
+}
+
+- (void)tapped {
+    self.alpha = 0.6;
+    [UIView animateWithDuration:0.15 animations:^{
+        self.alpha = 1.0;
+    }];
+    BKNotificationsSettingsController *controller = [[BKNotificationsSettingsController alloc] init];
+    UINavigationController *navigationController = self.host.navigationController;
+    if (navigationController) {
+        [navigationController pushViewController:controller animated:YES];
+    } else {
+        UINavigationController *wrapper = [[UINavigationController alloc] initWithRootViewController:controller];
+        [self.host presentViewController:wrapper animated:YES completion:nil];
+    }
+}
+
+@end
+
+static UITableView *bkFindTableView(UIView *root) {
+    if ([root isKindOfClass:[UITableView class]]) return (UITableView *)root;
+    for (UIView *subview in root.subviews) {
+        UITableView *found = bkFindTableView(subview);
+        if (found) return found;
+    }
+    return nil;
+}
+
+static UIScrollView *bkFindScrollView(UIView *root) {
+    __block UIScrollView *best = nil;
+    __block CGFloat bestArea = 0.0;
+    __block void (^walk)(UIView *) = nil;
+    walk = ^(UIView *view) {
+        if ([view isKindOfClass:[UIScrollView class]] && ![view isKindOfClass:[UITableView class]]) {
+            CGFloat area = view.bounds.size.width * view.bounds.size.height;
+            if (area > bestArea) {
+                bestArea = area;
+                best = (UIScrollView *)view;
+            }
+        }
+        for (UIView *subview in view.subviews) walk(subview);
+    };
+    walk(root);
+    return best;
+}
+
+static void bkInjectRow(UIViewController *controller) {
+    if (![controller isViewLoaded]) return;
+    UIView *root = controller.view;
+    if (!root) return;
+    if ([root viewWithTag:kBKRowTag]) return;
+
+    UITableView *tableView = bkFindTableView(root);
+    if (tableView) {
+        if (tableView.tableFooterView && tableView.tableFooterView.tag == kBKRowTag) return;
+        CGFloat width = CGRectGetWidth(tableView.bounds);
+        UIView *container = [[UIView alloc] initWithFrame:CGRectMake(0, 0, width, 76)];
+        container.backgroundColor = [UIColor clearColor];
+        container.tag = kBKRowTag;
+        container.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+
+        BKEntryRowView *row = [[BKEntryRowView alloc] initWithWidth:width - 40.0];
+        row.host = controller;
+        row.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        row.frame = CGRectMake(20.0, 12.0, width - 40.0, 52.0);
+        [container addSubview:row];
+
+        tableView.tableFooterView = container;
+        klog(@"пункт настроек добавлен (table footer)");
+        return;
+    }
+
+    UIScrollView *scrollView = bkFindScrollView(root);
+    if (scrollView) {
+        CGFloat width = CGRectGetWidth(scrollView.bounds) - 32.0;
+        BKEntryRowView *row = [[BKEntryRowView alloc] initWithWidth:width];
+        row.host = controller;
+        row.tag = kBKRowTag;
+        row.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+
+        CGFloat y = MAX(scrollView.contentSize.height, CGRectGetHeight(scrollView.bounds)) + 12.0;
+        row.frame = CGRectMake(16.0, y, width, 52.0);
+        [scrollView addSubview:row];
+        scrollView.contentSize = CGSizeMake(scrollView.contentSize.width, y + 52.0 + 32.0);
+        klog(@"пункт настроек добавлен (scroll view)");
+        return;
+    }
+
+    CGFloat width = CGRectGetWidth(root.bounds) - 32.0;
+    BKEntryRowView *row = [[BKEntryRowView alloc] initWithWidth:width];
+    row.host = controller;
+    row.tag = kBKRowTag;
+    row.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
+    CGFloat height = CGRectGetHeight(root.bounds);
+    row.frame = CGRectMake(16.0, height - 52.0 - 16.0, width, 52.0);
+    [root addSubview:row];
+    klog(@"пункт настроек добавлен (поверх окна)");
+}
+
+static BOOL bkBubblesSettingsClass(NSString *className) {
+    return [className containsString:@"BubblesSettings"] || [className containsString:@"BubbleSettings"];
+}
+
+static void bkMaybeInject(UIViewController *controller) {
+    if (![controller isKindOfClass:[UIViewController class]]) return;
+    if (!bkBubblesSettingsClass(NSStringFromClass([controller class]))) return;
+    __weak UIViewController *weakController = controller;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIViewController *strongController = weakController;
+        if (strongController && strongController.view.window) {
+            bkInjectRow(strongController);
+        }
+    });
+}
+
+%hook UINavigationController
+
+- (void)pushViewController:(UIViewController *)viewController animated:(BOOL)animated {
+    %orig;
+    bkMaybeInject(viewController);
+}
+
+- (void)setViewControllers:(NSArray<UIViewController *> *)viewControllers animated:(BOOL)animated {
+    %orig;
+    if (viewControllers.count > 0) bkMaybeInject(viewControllers.lastObject);
+}
+
+%end
+
+%hook UIViewController
+
+- (void)viewDidAppear:(BOOL)animated {
+    %orig;
+    if (bkBubblesSettingsClass(NSStringFromClass([self class]))) bkMaybeInject(self);
+}
+
+%end
