@@ -13,6 +13,8 @@
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <objc/runtime.h>
+#import <stdlib.h>
+#import <string.h>
 
 #pragma mark - Log
 
@@ -419,8 +421,6 @@ static BOOL gBKInBackground = NO;
 
 #pragma mark - Entry point in the Bubbles settings screen
 
-static const void *kBKEntryInstalledKey = &kBKEntryInstalledKey;
-
 static void BKOpenSettings(UIViewController *host) {
     if (!host) {
         return;
@@ -441,21 +441,30 @@ static void BKOpenSettings(UIViewController *host) {
 }
 
 static void BKInstallSettingsEntry(UIViewController *controller) {
-    if (!controller || objc_getAssociatedObject(controller, kBKEntryInstalledKey)) {
+    if (!controller) {
         return;
     }
     UINavigationItem *navigationItem = controller.navigationItem;
     if (!navigationItem) {
         return;
     }
-    objc_setAssociatedObject(controller, kBKEntryInstalledKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+    NSString *title = BKL(@"Background notifications", @"Уведомления в фоне");
+    for (UIBarButtonItem *existing in navigationItem.rightBarButtonItems) {
+        if ([existing.title isEqualToString:title]) {
+            return;
+        }
+    }
+    if ([navigationItem.rightBarButtonItem.title isEqualToString:title]) {
+        return;
+    }
 
     __weak UIViewController *weakController = controller;
     UIBarButtonItem *item =
         [[UIBarButtonItem alloc] initWithPrimaryAction:[UIAction actionWithHandler:^(UIAction *action) {
             BKOpenSettings(weakController);
         }]];
-    item.title = BKL(@"Background notifications", @"Уведомления в фоне");
+    item.title = title;
 
     NSMutableArray<UIBarButtonItem *> *items = [NSMutableArray array];
     if (navigationItem.rightBarButtonItems.count > 0) {
@@ -507,6 +516,77 @@ static void BKSwizzleInstanceMethod(Class cls, SEL original, SEL replacement) {
 }
 
 @end
+
+// The Bubbles settings controller is a private Swift class and its
+// viewDidAppear: override does not necessarily call super. Hook the concrete
+// classes as well, so the entry is installed even in that case.
+static NSMutableDictionary<NSString *, NSValue *> *gBKOriginalAppearIMPs = nil;
+
+static void BKSettingsViewDidAppear(id self, SEL _cmd, BOOL animated) {
+    Class cls = object_getClass(self);
+    NSValue *originalValue = nil;
+    while (cls && !(originalValue = gBKOriginalAppearIMPs[NSStringFromClass(cls)])) {
+        cls = class_getSuperclass(cls);
+    }
+    if (originalValue) {
+        IMP original = (IMP)[originalValue pointerValue];
+        ((void (*)(id, SEL, BOOL))original)(self, _cmd, animated);
+    }
+    if (BKBubblesSettingsController((UIViewController *)self)) {
+        BKInstallSettingsEntry((UIViewController *)self);
+    }
+}
+
+static void BKHookSettingsViewDidAppear(Class cls) {
+    if (!cls || ![cls isSubclassOfClass:[UIViewController class]]) {
+        return;
+    }
+    NSString *key = NSStringFromClass(cls);
+    if (gBKOriginalAppearIMPs[key]) {
+        return;
+    }
+    SEL selector = @selector(viewDidAppear:);
+    Method method = class_getInstanceMethod(cls, selector);
+    if (!method) {
+        return;
+    }
+    if (!gBKOriginalAppearIMPs) {
+        gBKOriginalAppearIMPs = [NSMutableDictionary dictionary];
+    }
+    gBKOriginalAppearIMPs[key] = [NSValue valueWithPointer:method_getImplementation(method)];
+    class_replaceMethod(cls, selector, (IMP)BKSettingsViewDidAppear, method_getTypeEncoding(method));
+    BKLog(@"swizzled viewDidAppear: для %@", key);
+}
+
+static void BKHookAllSettingsClasses(void) {
+    int count = objc_getClassList(NULL, 0);
+    if (count <= 0) {
+        return;
+    }
+    Class *classes = (Class *)malloc(sizeof(Class) * count);
+    if (!classes) {
+        return;
+    }
+    count = objc_getClassList(classes, count);
+    int matched = 0;
+    for (int index = 0; index < count; index++) {
+        Class cls = classes[index];
+        const char *name = class_getName(cls);
+        if (!name) {
+            continue;
+        }
+        if (!strstr(name, "BubbleSettings") && !strstr(name, "BubblesSettings")) {
+            continue;
+        }
+        if (![cls isSubclassOfClass:[UIViewController class]]) {
+            continue;
+        }
+        BKHookSettingsViewDidAppear(cls);
+        matched++;
+    }
+    free(classes);
+    BKLog(@"классов настроек Bubbles найдено: %d", matched);
+}
 
 #pragma mark - Application lifecycle
 
@@ -588,6 +668,7 @@ static void BKBootstrap(void) {
             BKSwizzleInstanceMethod([UIViewController class],
                                     @selector(viewDidAppear:),
                                     @selector(bk_viewDidAppear:));
+            BKHookAllSettingsClasses();
 
             [BKLifecycleObserver shared];
             [BKBackgroundKeepAlive shared];
