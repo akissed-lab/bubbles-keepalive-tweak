@@ -804,10 +804,12 @@ static UITableView *bkFindTableView(UIView *root) {
 }
 
 static UIScrollView *bkFindScrollView(UIView *root) {
-    __block UIScrollView *best = nil;
-    __block CGFloat bestArea = 0.0;
-    __block void (^walk)(UIView *) = nil;
-    walk = ^(UIView *view) {
+    UIScrollView *best = nil;
+    CGFloat bestArea = 0.0;
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root];
+    while (stack.count > 0) {
+        UIView *view = stack.lastObject;
+        [stack removeLastObject];
         if ([view isKindOfClass:[UIScrollView class]] && ![view isKindOfClass:[UITableView class]]) {
             CGFloat area = view.bounds.size.width * view.bounds.size.height;
             if (area > bestArea) {
@@ -815,9 +817,8 @@ static UIScrollView *bkFindScrollView(UIView *root) {
                 best = (UIScrollView *)view;
             }
         }
-        for (UIView *subview in view.subviews) walk(subview);
-    };
-    walk(root);
+        for (UIView *subview in view.subviews) [stack addObject:subview];
+    }
     return best;
 }
 
