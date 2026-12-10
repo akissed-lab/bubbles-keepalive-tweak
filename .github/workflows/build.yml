@@ -16,7 +16,14 @@ jobs:
         run: |
           mkdir out
           find .theos -name 'BubblesKeepAlive.dylib' -exec cp {} out/ \;
+          echo "--- install name ---"
+          otool -D out/BubblesKeepAlive.dylib
+          echo "--- linked libraries ---"
           otool -L out/BubblesKeepAlive.dylib
+          if otool -L out/BubblesKeepAlive.dylib | grep -qi substrate; then
+            echo "ERROR: dylib still links CydiaSubstrate" >&2
+            exit 1
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: dylib
